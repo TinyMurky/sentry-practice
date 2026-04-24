@@ -1,0 +1,5 @@
+<clickhouse>
+    <!-- 只綁定 IPv4，避免 IPv6 DNS 解析問題 -->
+    <listen_host>0.0.0.0</listen_host>
+    <listen_try>1</listen_try>
+</clickhouse>

@@ -1,0 +1,23 @@
+# Sentry 主要設定
+# 詳細文件：https://develop.sentry.dev/config/
+
+# Redis cluster
+redis.clusters:
+  default:
+    hosts:
+      0:
+        host: redis
+        port: 6379
+
+# Cache 使用 Redis
+cache.backend: 'sentry.cache.redis.RedisCache'
+cache.options: {}
+
+# Mail（選填，若要啟用 email 通知請填入）
+# mail.backend: 'smtp'
+# mail.host: 'smtp.gmail.com'
+# mail.port: 587
+# mail.username: 'your@gmail.com'
+# mail.password: 'app-password'
+# mail.use-tls: true
+# mail.from: 'sentry@yourdomain.com'
