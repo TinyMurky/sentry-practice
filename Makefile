@@ -119,7 +119,11 @@ DEMO_DIR := demo/go-server
 #   1. 開啟 http://localhost:9000 → 登入（admin@sentry.local / Admin1234!）
 #   2. 左上角 Create Project → 選 Go → 完成建立
 #   3. Settings → Projects → <project> → Client Keys (DSN)
-#   4. 複製 DSN，格式：http://<key>@localhost:3000/<project-id>
+#   4. 複製 DSN，並把 @localhost:9000 改為 @localhost:3000
+#
+# 注意：DSN 的 host port 必須是 3000（Relay），而非 9000（Sentry web）。
+# Sentry 25.x 已將 SDK ingest endpoint 從 web 移除，所有 SDK 事件須先
+# 送到 Relay（port 3000），再由 Relay 寫入 Kafka；直接打 9000 會 404。
 #
 # 範例：
 #   make demo-run SENTRY_DSN='http://abc123@localhost:3000/2'
@@ -132,6 +136,10 @@ demo-run: ## 執行 Go demo server，範例：make demo-run SENTRY_DSN='http://<
 		echo "    1. 開啟 http://localhost:9000（admin@sentry.local / Admin1234!）"; \
 		echo "    2. 左上角 Create Project → 選 Go → 建立"; \
 		echo "    3. Settings → Projects → <project> → Client Keys (DSN)"; \
+		echo "    4. 複製 DSN，並把 @localhost:9000 改為 @localhost:3000"; \
+		echo ""; \
+		echo "  \033[33m注意：port 必須是 3000（Relay），不是 9000（web）\033[0m"; \
+		echo "  Sentry 25.x 的 SDK ingest endpoint 已移至 Relay，直接打 9000 會 404。"; \
 		echo ""; \
 		echo "  執行範例："; \
 		echo "    make demo-run SENTRY_DSN='http://abc123@localhost:3000/2'"; \

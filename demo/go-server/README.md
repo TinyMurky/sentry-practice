@@ -8,7 +8,7 @@
 
 | 需求 | 版本 |
 |------|------|
-| Go | 1.21+ |
+| Go | 1.25+ |
 | Sentry（本機）| `make up`（參考根目錄 README） |
 
 ---
@@ -18,23 +18,29 @@
 1. 開啟 [http://localhost:9000](http://localhost:9000)，登入（`admin@sentry.local` / `Admin1234!`）
 2. 左上角 **Create Project** → 選 `Go` → 建立
 3. **Settings → Projects → \<你的 project\> → Client Keys (DSN)**
-4. 複製 DSN，格式為 `http://<key>@localhost:9000/<project-id>`
-5. ex: "http://a4b50c04ef00cd52c052ea13f781fe88@localhost:9000/2"
+4. 複製 DSN，並把 `@localhost:9000` 改為 `@localhost:3000`
+5. ex: `http://a4b50c04ef00cd52c052ea13f781fe88@localhost:3000/2`
+
+> **為什麼是 port 3000？**
+> Sentry 25.x 已將 SDK ingest endpoint（`/api/<id>/envelope/`）從 web（port 9000）移除。
+> 所有 SDK 事件必須送到 **Relay**（port 3000），再由 Relay 寫入 Kafka。
+> UI 顯示的 DSN 預設仍是 9000，取得後需手動改為 3000，否則送出的 event 會收到 404。
+
 ---
 
 ## 快速啟動
 
 ```bash
 # 方法 1：從根目錄使用 Makefile
-make demo-run SENTRY_DSN='http://key@localhost:9000/1'
+make demo-run SENTRY_DSN='http://key@localhost:3000/1'
 
 # 方法 2：直接在此目錄執行
-export SENTRY_DSN='http://key@localhost:9000/1'
+export SENTRY_DSN='http://key@localhost:3000/1'
 go run main.go
 
 # 方法 3：先編譯再執行
 make demo-build
-SENTRY_DSN='http://key@localhost:9000/1' ./sentry-demo
+SENTRY_DSN='http://key@localhost:3000/1' ./sentry-demo
 ```
 
 程式啟動後會**立即依序執行 Demo 1–5**，然後在 `:8080` 啟動 HTTP server。

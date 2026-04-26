@@ -22,67 +22,147 @@ open http://localhost:9000
 ## 架構概覽
 
 ```
-瀏覽器 / SDK
-     │
+SDK（Go / Python / ...）
+     │  POST /api/<id>/envelope/
      ▼
- [web :9000]  ──► [worker]  ──► [cron]
-     │                │
-     ▼                ▼
- [postgres]       [redis]
-     │
+[relay :3000]          ← SDK 的唯一入口（Sentry 25.x 已將 ingest 從 web 移除）
+     │                    Relay 驗證 DSN、正規化 envelope
+     │  register/challenge → register/response
      ▼
- [kafka] ◄── [zookeeper]
+[nginx :80]            ← Relay 向 Sentry web 做 challenge-response 認證時的代理
+     │                    （原因見下方「為什麼需要 nginx」）
+     ▼
+[web :9000]            ← Sentry 主應用（UI + 管理 API，不再處理 SDK ingest）
      │
-     ├──► [snuba-consumer]
-     │         │
-     └──► [snuba-outcomes-consumer]
-               │
-               ▼
-          [snuba-api] ──► [clickhouse]
+     ├──► [worker]     ← Celery 背景工作，處理 save_event / 通知等非同步任務
+     └──► [cron]       ← Celery Beat 定時排程
 
- [symbolicator] ◄── web（native crash 解析）
+Relay 在完成認證後直接把 envelope 寫入 Kafka，不再經過 web：
+
+[relay] ──► [kafka :9092] ──► [ingest-consumer]     ← 解析 envelope → 觸發 Celery save_event
+                         └──► [post-process-forwarder] ← 把處理完的 error 轉發到 events topic
+
+[worker] save_event 完成後 ──► [kafka] events topic
+                                    │
+                                    ▼
+                              [snuba-consumer]  ← 批次寫入 ClickHouse
+                                    │
+                                    ▼
+                              [clickhouse]      ← 原始 event 儲存
+                                    ▲
+                              [snuba-api :1218] ← Sentry web 查詢 event 的抽象層
+
+[zookeeper] ← Kafka 協調
+[symbolicator :3021] ← native crash symbolication（web 呼叫）
+[postgres :5432]     ← 專案、Issue、使用者等應用程式資料
+[redis :6379]        ← 快取、Celery broker、rate limiting
 ```
 
 ---
 
-## 十二個組成服務
+## Sentry 25.x 重要架構說明
+
+### SDK DSN port 必須用 3000，不能用 9000
+
+Sentry 25.x 已將 `/api/<id>/store/` 與 `/api/<id>/envelope/` 從 **web（port 9000）移除**。所有 SDK 事件必須送到 **Relay（port 3000）**，再由 Relay 直接寫入 Kafka。
+
+| 版本 | SDK 送事件到 |
+|------|------------|
+| Sentry < 24.x | web :9000 |
+| Sentry 25.x+ | **Relay :3000** |
+
+**DSN 正確格式：**
+
+```
+http://<key>@localhost:3000/<project-id>
+                      ^^^^
+                      Relay port，不是 9000
+```
+
+Sentry UI 的 Client Keys 頁面顯示的 DSN 預設仍是 port 9000，取得後**需手動把 port 改為 3000**。
+
+---
+
+### 為什麼需要 nginx
+
+Relay 在 managed 模式下，啟動時需要向 Sentry web 做 **challenge-response 認證**（`POST /api/0/relays/register/challenge/` → `POST /api/0/relays/register/response/`）。
+
+**沒有 nginx 時的問題：**
+
+Sentry web 使用 **uWSGI** 作為 WSGI server。uWSGI 預設在每個 request 結束後**關閉 TCP connection**（不保持 keep-alive）。Relay 的 HTTP client（reqwest / hyper）會把已關閉的 connection 留在 pool 裡當作可用連線，下次發 request 時重用這條 stale connection，導致：
+
+```
+relay: "could not send request to upstream"
+nginx: connect() failed (111: Connection refused)
+```
+
+**nginx 如何解決：**
+
+在 Relay 和 web 之間插入一層 nginx，設定 `proxy_set_header Connection "close"`。這強制 nginx 在每次 proxy 到 uWSGI 時都建立新的 TCP connection，避免 Relay 的 pool 拿到 stale connection：
+
+```
+Relay  ──HTTP──►  nginx :80  ──每次新 TCP──►  web :9000（uWSGI）
+```
+
+**nginx 還解決的另一個問題：**
+
+Docker container 重啟後 IP 會改變，但 nginx 的 upstream block 在啟動時靜態解析 hostname，重啟後不更新。設定 `resolver 127.0.0.11`（Docker 內建 DNS）搭配 `set $upstream web:9000`，讓 nginx 動態解析 hostname，避免 IP 快取失效：
+
+```nginx
+resolver 127.0.0.11 valid=5s;
+set $upstream web:9000;
+proxy_pass http://$upstream;
+```
+
+---
+
+## 服務一覽
 
 ### 資料層
 
-| # | 服務 | Image | 對外 Port | 內部 Port | 說明 |
-|---|------|-------|-----------|-----------|------|
-| 1 | **postgres** | `postgres:14-alpine` | `5432` | `5432` | 主要關聯資料庫，儲存專案、使用者、Issue、規則等所有應用程式資料 |
-| 2 | **redis** | `redis:6.2-alpine` | `6379` | `6379` | 快取與 Celery Broker，提供速率限制、佇列、Session cache 功能 |
-| 3 | **clickhouse** | `clickhouse/clickhouse-server:23.8` | `8123` `9001` | `8123`（HTTP）`9000`（Native） | 高效能列式資料庫，儲存所有原始 event 資料，供 Snuba 查詢 |
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 1 | **postgres** | `postgres:14-alpine` | `5433` | 主要關聯資料庫，儲存專案、使用者、Issue、規則等應用程式資料 |
+| 2 | **redis** | `redis:6.2-alpine` | `6379` | 快取與 Celery Broker |
+| 3 | **clickhouse** | `clickhouse/clickhouse-server:23.8` | `8123` `9001` | 高效能列式資料庫，儲存所有原始 event 資料 |
 
 ### 訊息層
 
-| # | 服務 | Image | 對外 Port | 內部 Port | 說明 |
-|---|------|-------|-----------|-----------|------|
-| 4 | **zookeeper** | `confluentinc/cp-zookeeper:7.5.3` | — | `2181` | Kafka 的分散式協調服務，管理 broker 狀態與 leader 選舉 |
-| 5 | **kafka** | `confluentinc/cp-kafka:7.5.3` | — | `9092` | 分散式訊息佇列，接收 Sentry 產生的 events 並分發給各 consumer |
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 4 | **zookeeper** | `confluentinc/cp-zookeeper:7.5.3` | — | Kafka 分散式協調服務 |
+| 5 | **kafka** | `confluentinc/cp-kafka:7.5.3` | — | 分散式訊息佇列，event pipeline 的核心 |
 
 ### 查詢層
 
-| # | 服務 | Image | 對外 Port | 內部 Port | 說明 |
-|---|------|-------|-----------|-----------|------|
-| 6 | **snuba-api** | `getsentry/snuba` | `1218` | `1218` | ClickHouse 查詢抽象層，提供 REST API 讓 Sentry web 查詢 event 資料 |
-| 7 | **snuba-consumer** | `getsentry/snuba` | — | — | 消費 Kafka `errors` topic，將 error events 批次寫入 ClickHouse |
-| 8 | **snuba-outcomes-consumer** | `getsentry/snuba` | — | — | 消費 Kafka `outcomes_raw` topic，記錄 event 接收結果（用於用量統計） |
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 6 | **snuba-api** | `getsentry/snuba` | `1218` | ClickHouse 查詢抽象層 |
+| 7 | **snuba-consumer** | `getsentry/snuba` | — | 消費 Kafka `events` topic，批次寫入 ClickHouse |
+| 8 | **snuba-outcomes-consumer** | `getsentry/snuba` | — | 消費 Kafka `outcomes_raw` topic |
 
 ### 應用層
 
-| # | 服務 | Image | 對外 Port | 內部 Port | 說明 |
-|---|------|-------|-----------|-----------|------|
-| 9 | **web** | `getsentry/sentry` | **`9000`** | `9000` | 主要 Web UI 與 Ingest API，接收 SDK 發送的 events 並提供管理介面 |
-| 10 | **worker** | `getsentry/sentry` | — | — | Celery 背景工作者，處理通知發送、資料後處理、Issue 分組等非同步任務 |
-| 11 | **cron** | `getsentry/sentry` | — | — | Celery Beat 定時排程器，觸發定期任務（如資料清理、digest 彙整） |
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 9 | **web** | `getsentry/sentry` | `9000` | Web UI 與管理 API（不再接收 SDK ingest） |
+| 10 | **worker** | `getsentry/sentry` | — | Celery 背景工作者 |
+| 11 | **cron** | `getsentry/sentry` | — | Celery Beat 排程器 |
+| 12 | **ingest-consumer** | `getsentry/sentry` | — | 消費 Kafka `ingest-events`，觸發 save_event 任務 |
+| 13 | **post-process-forwarder** | `getsentry/sentry` | — | 把處理完的 error 轉發到 `events` topic |
+
+### 代理 / 閘道層
+
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 14 | **nginx** | `nginx:alpine` | — | Relay 與 web 之間的代理，解決 uWSGI stale connection 問題 |
+| 15 | **relay** | `getsentry/relay` | `3000` | SDK 事件接收閘道，驗證 DSN 並把 envelope 寫入 Kafka |
 
 ### 工具層
 
-| # | 服務 | Image | 對外 Port | 內部 Port | 說明 |
-|---|------|-------|-----------|-----------|------|
-| 12 | **symbolicator** | `getsentry/symbolicator` | — | `3021` | Native crash symbolication 服務，將 crash dump 的記憶體位址解析為原始程式碼位置 |
+| # | 服務 | Image | 對外 Port | 說明 |
+|---|------|-------|-----------|------|
+| 16 | **symbolicator** | `getsentry/symbolicator` | — | Native crash symbolication |
 
 ---
 
@@ -95,8 +175,6 @@ open http://localhost:9000
 | URL | http://localhost:9000 |
 | 帳號 | `admin@sentry.local` |
 | 密碼 | `Admin1234!` |
-
-瀏覽器直接開啟即可。
 
 ---
 
@@ -112,120 +190,52 @@ open http://localhost:9000
 | User | `sentry` |
 | Password | `sentry` |
 
-**推薦工具**
-
-**[PGAdmin 4](https://www.pgadmin.org/download/)（圖形化，推薦）**
-1. 安裝並開啟 PGAdmin
-2. 左側右鍵 `Servers` → `Register` → `Server`
-3. **General** 分頁：Name 填 `Sentry`
-4. **Connection** 分頁填入上表資訊
-5. 點 `Save`
-
-**[DBeaver](https://dbeaver.io/)（通用，支援多種 DB）**
-1. 新增連線 → 選 `PostgreSQL`
-2. 填入上表資訊 → 點 `Test Connection` → `Finish`
-
 **CLI（免安裝）**
 ```bash
 make shell-db
-# 或
-docker compose exec postgres psql -U sentry sentry
 ```
 
 ---
 
 ### Redis
 
-**連線資訊**
-
 | 項目 | 值 |
 |------|----|
 | Host | `localhost` |
 | Port | `6379` |
-| Password | （無） |
-| DB Index | `0`（Sentry 主要用）、`1`（Snuba 用） |
+| DB Index | `0`（Sentry）、`1`（Snuba） |
 
-**推薦工具**
-
-**[RedisInsight](https://redis.io/insight/)（官方免費 GUI）**
-1. 下載並開啟 RedisInsight
-2. 點 `Add Redis Database`
-3. Host: `localhost`，Port: `6379`
-4. 點 `Add Redis Database`
-
-**[Another Redis Desktop Manager](https://github.com/qishibo/AnotherRedisDesktopManager)（輕量替代）**
-1. 新增連線 → Host: `localhost`，Port: `6379`
-2. 點 `OK`
-
-**CLI（免安裝）**
 ```bash
 make shell-redis
-# 或
-docker compose exec redis redis-cli
-
-# 常用指令
-KEYS *           # 列出所有 key
-DBSIZE           # key 總數
-INFO server      # 伺服器資訊
 ```
 
 ---
 
 ### ClickHouse
 
-**連線資訊**
-
 | 項目 | 值 |
 |------|----|
-| HTTP URL | `http://localhost:8123` |
-| Host | `localhost` |
-| HTTP Port | `8123` |
-| Native Port | `9001`（對外）/ `9000`（容器內） |
+| HTTP URL | http://localhost:8123/play |
+| Native Port | `9001` |
 | User | `default` |
 | Password | （無） |
-| Database | `default` |
 
-**推薦工具**
-
-**內建 Play UI（免安裝，最快）**
-
-直接開啟瀏覽器：[http://localhost:8123/play](http://localhost:8123/play)
-
-右上角填入：
-- User: `default`
-- Password: （留空）
-
-範例查詢：
 ```sql
--- 查看所有 table
-SHOW TABLES FROM default;
-
--- 查看 error 事件
+-- 查看 error 事件數
 SELECT count() FROM errors_local;
 
--- 查看最新 10 筆 error
+-- 最新 10 筆
 SELECT event_id, project_id, timestamp, message
 FROM errors_local
 ORDER BY timestamp DESC
 LIMIT 10;
 ```
 
-**DBeaver**
-1. 新增連線 → 搜尋 `ClickHouse` → 選擇
-2. Host: `localhost`，Port: `8123`，User: `default`
-3. 點 `Test Connection`（需要下載 ClickHouse JDBC driver，DBeaver 會自動提示）
-
-**[Tabix](https://tabix.io/)（線上 ClickHouse UI）**
-1. 開啟 https://ui.tabix.io
-2. HTTP: `http://localhost:8123`，Login: `default`，Password: 留空
-
 ---
 
 ### Kafka
 
-Kafka 的 advertised listener 設為 Docker 內部 hostname（`kafka:9092`），**外部工具無法直接連線**。
-
-**建議用 CLI 操作（免安裝）**
+Kafka advertised listener 設為 Docker 內部 hostname（`kafka:9092`），外部工具無法直接連線，建議用 CLI：
 
 ```bash
 # 進入 kafka 容器
@@ -234,62 +244,54 @@ docker compose exec kafka bash
 # 列出所有 topics
 kafka-topics --list --bootstrap-server localhost:9092
 
-# 查看特定 topic 的訊息數
-kafka-topics --describe --topic ingest-events --bootstrap-server localhost:9092
+# 查看各 topic 的訊息數（offset）
+kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic ingest-events
+kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic events
 
-# 即時消費訊息（監看 event 流）
-kafka-console-consumer \
-  --bootstrap-server localhost:9092 \
-  --topic ingest-events \
-  --from-beginning \
-  --max-messages 10
+# 查看 consumer 落後量
+kafka-consumer-groups --bootstrap-server localhost:9092 --describe --group ingest-consumer
+kafka-consumer-groups --bootstrap-server localhost:9092 --describe --group snuba-consumers
 ```
 
-**常用 Sentry Kafka Topics**
+**主要 Kafka Topics**
 
-| Topic | 說明 |
-|-------|------|
-| `ingest-events` | SDK 送來的原始 events |
-| `events` | 處理過的 error events |
-| `transactions` | Performance 事務資料 |
-| `outcomes` | Event 處理結果（接受/拒絕） |
-| `snuba-errors` | Snuba consumer 處理的 errors |
+| Topic | 生產者 | 消費者 | 說明 |
+|-------|--------|--------|------|
+| `ingest-events` | Relay | ingest-consumer | SDK 送來的原始 envelope |
+| `events` | worker（save_event） | snuba-consumer | 處理完的 error events |
+| `outcomes` | Relay / worker | snuba-outcomes-consumer | Event 處理結果統計 |
 
 ---
 
 ### Snuba API
-
-Snuba 提供 ClickHouse 的 REST 查詢介面，供 Sentry web 使用。
 
 | 項目 | 值 |
 |------|----|
 | URL | http://localhost:1218 |
 
 ```bash
-# 健康確認
 curl http://localhost:1218/health
-
-# 查詢 errors storage schema
-curl http://localhost:1218/errors/schema
-
-# 用 Snuba 查詢語法查 error 數
-curl -X POST http://localhost:1218/query \
-  -H 'Content-Type: application/json' \
-  -d '{"dataset":"events","query":{"selected_columns":["event_id"],"limit":5}}'
 ```
 
 ---
 
-### Zookeeper / Snuba Consumer / Worker / Cron / Symbolicator
-
-這些服務為背景基礎設施，**沒有對外 UI**，透過 log 監控即可：
+## Demo — Go Server
 
 ```bash
-make logs                         # 所有服務
-docker compose logs -f zookeeper
-docker compose logs -f worker
-docker compose logs -f snuba-consumer
-docker compose logs -f symbolicator
+# 取得 DSN：
+# 1. 開啟 http://localhost:9000 → 登入
+# 2. Create Project → 選 Go
+# 3. Settings → Projects → <project> → Client Keys (DSN)
+# 4. 複製 DSN，並把 port 9000 改為 3000
+
+make demo-run SENTRY_DSN='http://<key>@localhost:3000/<project-id>'
+```
+
+server 啟動後：
+
+```bash
+make demo-http    # 送出帶 HTTP context 的 error
+make demo-panic   # 觸發 panic（HTTP 500）
 ```
 
 ---
@@ -297,17 +299,17 @@ docker compose logs -f symbolicator
 ## 指令說明
 
 ```bash
-make help            # 查看所有可用指令
+make help
 ```
 
 | 指令 | 說明 |
 |------|------|
-| `make setup` | 首次安裝（產生金鑰、migration、建帳號） |
+| `make setup` | 首次安裝 |
 | `make up` | 啟動所有服務 |
 | `make down` | 停止所有服務（保留資料） |
 | `make restart` | 重啟所有服務 |
 | `make restart-web` | 只重啟 web / worker / cron |
-| `make stop` | 暫停容器（不刪除） |
+| `make stop` | 暫停容器 |
 | `make status` | 查看容器狀態 |
 | `make logs` | 即時查看所有 log |
 | `make logs-web` | 查看 web 服務 log |
@@ -317,7 +319,7 @@ make help            # 查看所有可用指令
 | `make shell-db` | 進入 psql 介面 |
 | `make shell-redis` | 進入 redis-cli 介面 |
 | `make upgrade` | 執行 DB migration（升版後使用） |
-| `make createuser EMAIL=x@x.com PASSWORD=xxx` | 新增管理員帳號 |
+| `make createuser EMAIL=x PASSWORD=xxx` | 新增管理員帳號 |
 | `make django-shell` | 進入 Django REPL |
 | `make pull` | 拉取最新 image |
 | `make clean` | 刪除所有容器與資料（不可逆） |
@@ -335,12 +337,18 @@ sentry/
 ├── readme.md                   # 本文件
 ├── config/
 │   ├── sentry/
-│   │   ├── config.yml          # Sentry 系統設定（URL、mail 等）
-│   │   └── sentry.conf.py      # Sentry Django 設定（DB、Redis、Cache）
+│   │   ├── config.yml          # Sentry 系統設定
+│   │   └── sentry.conf.py      # Sentry Django 設定（DB、Redis、Kafka、Snuba）
+│   ├── relay/
+│   │   └── config.yml          # Relay 設定（upstream、Kafka、processing mode）
+│   ├── nginx/
+│   │   └── nginx.conf          # nginx 代理設定（動態 DNS resolver、Connection:close）
 │   ├── clickhouse/
 │   │   └── listen.xml          # ClickHouse 監聽設定（IPv4 only）
 │   └── symbolicator/
 │       └── config.yml          # Symbolicator 設定
+└── demo/
+    └── go-server/              # Go demo server，展示 Sentry SDK 整合
 ```
 
 ---
