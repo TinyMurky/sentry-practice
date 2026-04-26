@@ -1,0 +1,26 @@
+relay:
+  # Sentry web 容器的 upstream URL（容器內部 hostname）
+  upstream: "http://nginx/"
+  host: "0.0.0.0"
+  port: 3000
+  # managed 模式：Relay 向 Sentry web 取得 project 設定並驗證 DSN
+  # processing.enabled = true 只支援 managed 模式
+  mode: managed
+
+processing:
+  # true = Relay 自己把 event 寫入 Kafka，不 forward 到 Sentry web
+  # （Sentry 25.x 的 web 已移除直接 ingest endpoint，必須透過 Relay + Kafka）
+  enabled: true
+  kafka_config:
+    - name: bootstrap.servers
+      value: "kafka:9092"
+    - name: message.max.bytes
+      value: "50000000"
+  redis: "redis://redis:6379"
+
+logging:
+  level: debug
+  format: json
+
+limits:
+  max_thread_count: 4

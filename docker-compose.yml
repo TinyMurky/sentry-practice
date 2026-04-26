@@ -242,6 +242,80 @@ services:
     <<: *sentry-defaults
     command: ["run", "cron"]
 
+  # ──────────────────────────────────────────────────────────────────────────
+  # 13. Sentry ingest-consumer — 消費 Kafka ingest-events topic
+  #
+  # Relay（processing mode）把事件寫入 Kafka ingest-events topic。
+  # 此 consumer 讀取並處理事件，寫入 PostgreSQL / ClickHouse，
+  # 以及發佈到下游 Kafka topic 供 snuba-consumer 使用。
+  # ──────────────────────────────────────────────────────────────────────────
+  ingest-consumer:
+    <<: *sentry-defaults
+    command:
+      - "run"
+      - "consumer"
+      - "ingest-events"
+      - "--consumer-group"
+      - "ingest-consumer"
+      - "--auto-offset-reset"
+      - "earliest"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 14. post-process-forwarder — 轉發處理後的錯誤事件到 errors Kafka topic
+  # ──────────────────────────────────────────────────────────────────────────
+  post-process-forwarder:
+    <<: *sentry-defaults
+    command:
+      - "run"
+      - "consumer"
+      - "post-process-forwarder-errors"
+      - "--consumer-group"
+      - "post-process-forwarder"
+      - "--auto-offset-reset"
+      - "earliest"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 13. nginx — Relay 與 Sentry web 之間的反向代理
+  #
+  # uWSGI 每次 request 後會關閉 TCP connection，導致 Relay 的 reqwest client
+  # 拿到 stale pooled connection 後送出 POST 失敗。加 nginx 做中間層：
+  #   Relay → nginx:80 → web:9000
+  # nginx 有 keepalive pool，並在 upstream 錯誤時自動 retry，解決此問題。
+  # ──────────────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      web:
+        condition: service_started
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 14. Relay — SDK 事件接收閘道（Sentry 25.x 必要元件）
+  #
+  # Sentry 25.x 已將 /api/<id>/store/ 與 /api/<id>/envelope/ 從 web 移除，
+  # 所有 SDK 事件必須先送到 Relay（port 3000），再由 Relay 直接寫入 Kafka。
+  #
+  # SDK DSN 格式：http://<key>@localhost:3000/<project-id>
+  #                                      ^^^^（Relay port，不是 9000）
+  # ──────────────────────────────────────────────────────────────────────────
+  relay:
+    image: "getsentry/relay:${SENTRY_VERSION:-latest}"
+    volumes:
+      - ./config/relay:/etc/relay
+    command: ["run", "--config", "/etc/relay"]
+    ports:
+      - "3000:3000"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nginx:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
@@ -251,3 +325,4 @@ volumes:
   clickhouse-data:
   symbolicator-data:
   sentry-data:
+  relay-data:

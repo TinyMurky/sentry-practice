@@ -90,6 +90,7 @@ else:
     SENTRY_OPTIONS["mail.backend"] = "dummy"
 
 SENTRY_OPTIONS["mail.from"] = env("SENTRY_SERVER_EMAIL") or "root@localhost"
+
 SENTRY_OPTIONS["mail.mailgun-api-key"] = env("SENTRY_MAILGUN_API_KEY") or ""
 
 if SENTRY_OPTIONS["mail.mailgun-api-key"]:
@@ -107,4 +108,27 @@ if not secret_key:
     )
 
 SENTRY_OPTIONS["system.secret-key"] = secret_key
+
+# ── 服務位址覆蓋 ──────────────────────────────────────────────────────────────
+# Sentry 25.x 預設把所有服務位址硬編為 127.0.0.1，Docker 環境中必須手動指向容器 hostname
+
+# Kafka：worker / web 發佈事件到 Kafka 用
+_kafka_brokers = env("SENTRY_KAFKA_HOSTS") or "kafka:9092"
+KAFKA_CLUSTERS["default"]["common"]["bootstrap.servers"] = _kafka_brokers
+
+# Snuba：事件查詢層（架在 ClickHouse 上）
+SENTRY_SNUBA = f"http://{env('SENTRY_SNUBA_HOST') or 'snuba-api'}:1218"
+
+# Symbolicator：native crash 符號解析
+_symbolicator = env("SENTRY_SYMBOLICATOR_URLS") or "http://symbolicator:3021"
+SENTRY_SYMBOLICATOR_URLS = [_symbolicator]
+
+# Relay 容器以 managed mode 連線，設定 True 讓 Sentry 自動核准 Relay 的 registration
+SENTRY_RELAY_OPEN_REGISTRATION = True
 SENTRY_USE_RELAY = True
+
+# Eventstream：直接寫入 Kafka（不走 Snuba HTTP API）
+# Snuba 的 /tests/{entity}/eventstream 端點在 25.x 不穩定；改用 KafkaEventStream
+# worker 把 post-process 後的事件寫到 Kafka "events" topic，
+# 再由 snuba-consumer 讀取後寫入 ClickHouse
+SENTRY_EVENTSTREAM = "sentry.eventstream.kafka.KafkaEventStream"

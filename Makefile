@@ -11,6 +11,15 @@ help: ## 顯示所有可用指令說明
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[34m%-28s\033[0m %s\n", $$1, $$2}'
 	@echo ""
+	@echo "  \033[33m取得 SENTRY_DSN（demo-run 必填）：\033[0m"
+	@echo "    1. 開啟 http://localhost:9000  （帳號 admin@sentry.local / Admin1234!）"
+	@echo "    2. 左上角 Create Project → 選 Go → 建立"
+	@echo "    3. Settings → Projects → <project> → Client Keys (DSN)"
+	@echo "    4. 複製 DSN，格式：http://<key>@localhost:3000/<project-id>"
+	@echo ""
+	@echo "  \033[33m範例：\033[0m"
+	@echo "    make demo-run SENTRY_DSN='http://abc123@localhost:3000/2'"
+	@echo ""
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 初始化
@@ -99,6 +108,54 @@ createuser: ## 建立管理員帳號，用法：make createuser EMAIL=x@x.com PA
 .PHONY: django-shell
 django-shell: ## 進入 Sentry Django shell（Python REPL）
 	@docker compose run --rm web django-admin shell
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Demo — Go Server
+# ─────────────────────────────────────────────────────────────────────────────
+DEMO_DIR := demo/go-server
+
+.PHONY: demo-run
+# SENTRY_DSN 取得步驟：
+#   1. 開啟 http://localhost:9000 → 登入（admin@sentry.local / Admin1234!）
+#   2. 左上角 Create Project → 選 Go → 完成建立
+#   3. Settings → Projects → <project> → Client Keys (DSN)
+#   4. 複製 DSN，格式：http://<key>@localhost:3000/<project-id>
+#
+# 範例：
+#   make demo-run SENTRY_DSN='http://abc123@localhost:3000/2'
+demo-run: ## 執行 Go demo server，範例：make demo-run SENTRY_DSN='http://<key>@localhost:3000/<id>'
+	@[ -n "$(SENTRY_DSN)" ] || ( \
+		echo ""; \
+		echo "  \033[31m錯誤：SENTRY_DSN 未提供\033[0m"; \
+		echo ""; \
+		echo "  取得步驟："; \
+		echo "    1. 開啟 http://localhost:9000（admin@sentry.local / Admin1234!）"; \
+		echo "    2. 左上角 Create Project → 選 Go → 建立"; \
+		echo "    3. Settings → Projects → <project> → Client Keys (DSN)"; \
+		echo ""; \
+		echo "  執行範例："; \
+		echo "    make demo-run SENTRY_DSN='http://abc123@localhost:3000/2'"; \
+		echo ""; \
+		exit 1 )
+	@cd $(DEMO_DIR) && SENTRY_DSN="$(SENTRY_DSN)" go run main.go
+
+.PHONY: demo-build
+demo-build: ## 編譯 Go demo server 為二進位檔（./demo/go-server/sentry-demo）
+	@cd $(DEMO_DIR) && go build -o sentry-demo .
+	@echo "✓ 編譯完成：$(DEMO_DIR)/sentry-demo"
+
+.PHONY: demo-deps
+demo-deps: ## 下載 Go demo server 依賴套件
+	@cd $(DEMO_DIR) && go mod tidy
+	@echo "✓ 依賴更新完成"
+
+.PHONY: demo-http
+demo-http: ## 送出 HTTP demo error（需先執行 demo-run，server 在 :8080）
+	@curl -sf http://localhost:8080/demo/http && echo "" || echo "server 未啟動，請先執行 make demo-run"
+
+.PHONY: demo-panic
+demo-panic: ## 觸發 HTTP panic demo（需先執行 demo-run，server 在 :8080）
+	@curl -sf http://localhost:8080/demo/panic || echo "✓ panic 已觸發並被 Sentry 捕捉（HTTP 500 是預期行為）"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 維護
