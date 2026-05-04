@@ -1,0 +1,3 @@
+<clickhouse>
+  <enable_workload_scheduling>true</enable_workload_scheduling>
+</clickhouse>

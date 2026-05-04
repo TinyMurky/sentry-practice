@@ -1,0 +1,342 @@
+
+# ──────────────────────────────────────────────
+# 共用 Sentry 環境變數 anchor
+# ──────────────────────────────────────────────
+x-sentry-env: &sentry-env
+  SENTRY_SECRET_KEY: "${SENTRY_SECRET_KEY:?請先執行 setup.sh 產生 .env}"
+  SENTRY_POSTGRES_HOST: postgres
+  SENTRY_DB_NAME: sentry
+  SENTRY_DB_USER: sentry
+  SENTRY_DB_PASSWORD: sentry
+  SENTRY_REDIS_HOST: redis
+  SENTRY_REDIS_PORT: "6379"
+  SENTRY_KAFKA_HOSTS: "kafka:9092"
+  SENTRY_CLICKHOUSE_HOST: clickhouse
+  SENTRY_SYMBOLICATOR_URLS: "http://symbolicator:3021"
+  SENTRY_EVENT_RETENTION_DAYS: "90"
+
+# ──────────────────────────────────────────────
+# 共用 Sentry 服務 anchor（web / worker / cron 繼承）
+# ──────────────────────────────────────────────
+x-sentry-defaults: &sentry-defaults
+  image: "getsentry/sentry:${SENTRY_VERSION:-latest}"
+  pull_policy: never
+  environment:
+    <<: *sentry-env
+  volumes:
+    - sentry-data:/data
+    - ./config/sentry:/etc/sentry
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    kafka:
+      condition: service_healthy
+    clickhouse:
+      condition: service_healthy
+    snuba-api:
+      condition: service_started
+  restart: unless-stopped
+
+# ──────────────────────────────────────────────
+# 共用 Snuba 環境變數 anchor
+# ──────────────────────────────────────────────
+x-snuba-env: &snuba-env
+  SNUBA_SETTINGS: docker
+  CLICKHOUSE_HOST: clickhouse
+  DEFAULT_BROKERS: "kafka:9092"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DB: "1"
+
+services:
+
+  # ────────────────────────
+  # 1. PostgreSQL — 主資料庫
+  # ────────────────────────
+  postgres:
+    image: postgres:14-alpine
+    pull_policy: never
+    environment:
+      POSTGRES_USER: sentry
+      POSTGRES_PASSWORD: sentry
+      POSTGRES_DB: sentry
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentry"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # ────────────────────────
+  # 2. Redis — cache & queue
+  # ────────────────────────
+  redis:
+    image: redis:6.2-alpine
+    pull_policy: never
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # ────────────────────────
+  # 3. Zookeeper — Kafka 協調
+  # ────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    pull_policy: never
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_LOG4J_ROOT_LOGLEVEL: WARN
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    restart: unless-stopped
+
+  # ────────────────────────
+  # 4. Kafka — Message Queue
+  # ────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    pull_policy: never
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  # ────────────────────────
+  # 5. ClickHouse — event 儲存
+  # ────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3-alpine
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "8123:8123"   # HTTP API & Play UI
+      - "9001:9000"   # Native protocol（避免與 Sentry web 9000 衝突）
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./config/clickhouse:/etc/clickhouse-server/config.d
+      - ./config/clickhouse-users:/etc/clickhouse-server/users.d
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+
+  # ────────────────────────────────────────────
+  # 6. Snuba API — Sentry 查詢層（架在 ClickHouse 上）
+  # ────────────────────────────────────────────
+  snuba-api:
+    image: "getsentry/snuba:${SENTRY_VERSION:-latest}"
+    pull_policy: never
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *snuba-env
+    ports:
+      - "1218:1218"
+    command: ["api"]
+    restart: unless-stopped
+
+  # ─────────────────────────────
+  # 7. Snuba Consumer — error 事件
+  # ─────────────────────────────
+  snuba-consumer:
+    image: "getsentry/snuba:${SENTRY_VERSION:-latest}"
+    pull_policy: never
+    depends_on:
+      - snuba-api
+    environment:
+      <<: *snuba-env
+    command:
+      - consumer
+      - --storage
+      - errors
+      - --auto-offset-reset=latest
+      - --max-batch-time-ms
+      - "750"
+    restart: unless-stopped
+
+  # ─────────────────────────────────
+  # 8. Snuba Consumer — outcomes 事件
+  # ─────────────────────────────────
+  snuba-outcomes-consumer:
+    image: "getsentry/snuba:${SENTRY_VERSION:-latest}"
+    pull_policy: never
+    depends_on:
+      - snuba-api
+    environment:
+      <<: *snuba-env
+    command:
+      - consumer
+      - --storage
+      - outcomes_raw
+      - --auto-offset-reset=earliest
+      - --max-batch-time-ms
+      - "750"
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────
+  # 9. Symbolicator — native crash symbolication
+  # ──────────────────────────────────────────
+  symbolicator:
+    image: "getsentry/symbolicator:${SYMBOLICATOR_VERSION:-latest}"
+    pull_policy: never
+    volumes:
+      - symbolicator-data:/data
+      - ./config/symbolicator:/etc/symbolicator
+    command: ["run", "--config", "/etc/symbolicator/config.yml"]
+    restart: unless-stopped
+
+  # ────────────────────────
+  # 10. Sentry Web UI
+  # ────────────────────────
+  web:
+    <<: *sentry-defaults
+    ports:
+      - "9000:9000"
+    command: ["run", "web"]
+
+  # ────────────────────────
+  # 11. Sentry Worker（Celery）
+  # ────────────────────────
+  worker:
+    <<: *sentry-defaults
+    command: ["run", "worker", "-c", "2"]
+
+  # ────────────────────────
+  # 12. Sentry Cron（Celery Beat）
+  # ────────────────────────
+  cron:
+    <<: *sentry-defaults
+    command: ["run", "cron"]
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 13. Sentry ingest-consumer — 消費 Kafka ingest-events topic
+  #
+  # Relay（processing mode）把事件寫入 Kafka ingest-events topic。
+  # 此 consumer 讀取並處理事件，寫入 PostgreSQL / ClickHouse，
+  # 以及發佈到下游 Kafka topic 供 snuba-consumer 使用。
+  # ──────────────────────────────────────────────────────────────────────────
+  ingest-consumer:
+    <<: *sentry-defaults
+    command:
+      - "run"
+      - "consumer"
+      - "ingest-events"
+      - "--consumer-group"
+      - "ingest-consumer"
+      - "--auto-offset-reset"
+      - "earliest"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 14. post-process-forwarder — 轉發處理後的錯誤事件到 errors Kafka topic
+  # ──────────────────────────────────────────────────────────────────────────
+  post-process-forwarder:
+    <<: *sentry-defaults
+    command:
+      - "run"
+      - "consumer"
+      - "post-process-forwarder-errors"
+      - "--consumer-group"
+      - "post-process-forwarder"
+      - "--auto-offset-reset"
+      - "earliest"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 13. nginx — Relay 與 Sentry web 之間的反向代理
+  #
+  # uWSGI 每次 request 後會關閉 TCP connection，導致 Relay 的 reqwest client
+  # 拿到 stale pooled connection 後送出 POST 失敗。加 nginx 做中間層：
+  #   Relay → nginx:80 → web:9000
+  # nginx 有 keepalive pool，並在 upstream 錯誤時自動 retry，解決此問題。
+  # ──────────────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    pull_policy: never
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      web:
+        condition: service_started
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 14. Relay — SDK 事件接收閘道（Sentry 25.x 必要元件）
+  #
+  # Sentry 25.x 已將 /api/<id>/store/ 與 /api/<id>/envelope/ 從 web 移除，
+  # 所有 SDK 事件必須先送到 Relay（port 3000），再由 Relay 直接寫入 Kafka。
+  #
+  # SDK DSN 格式：http://<key>@localhost:3000/<project-id>
+  #                                      ^^^^（Relay port，不是 9000）
+  # ──────────────────────────────────────────────────────────────────────────
+  relay:
+    image: "getsentry/relay:${SENTRY_VERSION:-latest}"
+    pull_policy: never
+    volumes:
+      - ./config/relay:/etc/relay
+    command: ["run", "--config", "/etc/relay"]
+    ports:
+      - "3000:3000"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nginx:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-data:
+  clickhouse-data:
+  symbolicator-data:
+  sentry-data:
+  relay-data:
